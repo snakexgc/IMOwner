@@ -106,7 +106,7 @@ jobs:
           notes=$(printf 'Windows x64 portable build.\n\nCommit: %s\nSHA-256: %s\n\n%s' "$GITHUB_SHA" "$SHA256" "$marker")
           fail() { echo "::error::$*" >&2; exit 1; }
 
-          # A pending draft tag may have no Git ref yet. GraphQL also finds that draft.
+          # Reserve the actual lightweight tag before creating a draft that refers to it.
           state=$(gh api graphql -f owner="$GITHUB_REPOSITORY_OWNER" -f repo="${GITHUB_REPOSITORY#*/}" \
             -f tag="$TAG" -f ref="refs/tags/$TAG" -f query='
             query($owner:String!, $repo:String!, $tag:String!, $ref:String!) {
@@ -114,8 +114,23 @@ jobs:
             }' --jq '.data.repository')
           release_id=$(jq -r '.release.databaseId // empty' <<< "$state")
           ref_sha=$(jq -r '.ref.target.oid // empty' <<< "$state")
+          if [[ -z "$ref_sha" ]]; then
+            [[ -z "$release_id" ]] || fail 'An existing release has lost its Git tag.'
+            gh api "$api/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+          fi
+          verify_tag() {
+            gh api "$api/git/ref/tags/$TAG" | jq -e --arg ref "refs/tags/$TAG" --arg sha "$GITHUB_SHA" \
+              '.ref == $ref and .object.type == "commit" and .object.sha == $sha' >/dev/null \
+              || fail "Tag $TAG is not a lightweight tag at the pushed commit."
+          }
+          verify_tag
+          if [[ -z "$release_id" && -n "$ref_sha" ]]; then
+            # Some draft edits generate an untagged-* name. Recover our own draft by its run marker.
+            release_id=$(gh api --paginate "$api/releases?per_page=100" | jq -rs --arg marker "$marker" '
+              [.[][] | select(.draft and (.body // "" | split("\n") | index($marker) != null)) | .id]
+              | if length > 1 then error("ambiguous drafts") else .[0] // empty end')
+          fi
           if [[ -z "$release_id" ]]; then
-            [[ -z "$ref_sha" ]] || fail "Tag $TAG already exists outside this release."
             release_id=$(gh api "$api/releases" -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
               -f name="IMOwner $TAG" -f body="$notes" -F draft=true --jq '.id')
           fi
@@ -123,19 +138,14 @@ jobs:
           endpoint="$api/releases/$release_id"
           release=$(gh api "$endpoint")
           jq -e --arg marker "$marker" --arg tag "$TAG" \
-            '.tag_name == $tag and (.body | split("\n") | index($marker) != null)' <<< "$release" >/dev/null \
+            '(.tag_name == $tag or (.draft and (.tag_name | startswith("untagged-")))) and
+             (.body | split("\n") | index($marker) != null)' <<< "$release" >/dev/null \
             || fail 'Existing release belongs to another workflow run.'
           published=$(jq -r '.draft | not' <<< "$release")
-          if [[ "$published" == false ]]; then
-            [[ $(jq -r '.target_commitish' <<< "$release") == "$GITHUB_SHA" ]] || fail 'Draft targets a different commit.'
-            if [[ -z "$ref_sha" ]]; then
-              gh api "$api/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
-            fi
-          fi
-          verify_tag() {
-            [[ $(gh api "$api/git/ref/tags/$TAG" --jq '.object.sha') == "$GITHUB_SHA" ]] || fail "Tag $TAG does not point to the pushed commit."
+          require_draft() {
+            gh api "$endpoint" | jq -e --arg marker "$marker" \
+              '.draft and (.body | split("\n") | index($marker) != null)' >/dev/null || fail 'Release is no longer our draft.'
           }
-          verify_tag
           existing=$(jq -c --arg name "$asset" '.assets[] | select(.name == $name)' <<< "$release")
           if [[ -n "$existing" && $(jq -r '.state' <<< "$existing") == uploaded ]]; then
             # An entire workflow rerun can rebuild a ZIP with different timestamps. Keep the original verified upload.
@@ -146,15 +156,31 @@ jobs:
             if [[ "$published" == true ]]; then echo "Already published: $TAG"; exit 0; fi
           else
             [[ "$published" == false ]] || fail 'Published release has no completed portable asset.'
+            require_draft
             if [[ -n "$existing" ]]; then
               [[ $(jq -r '.state' <<< "$existing") == starter ]] || fail 'Unexpected draft asset state.'
               gh api --method DELETE "$api/releases/assets/$(jq -r '.id' <<< "$existing")"
             fi
-            gh api --method PATCH "$endpoint" -f body="$notes" --silent
-            gh release upload "$TAG" "package/$asset" --repo "$GITHUB_REPOSITORY"
+            if [[ $(jq -r '.body' <<< "$release") != "$notes" || $(jq -r '.tag_name' <<< "$release") != "$TAG" ]]; then
+              gh api --method PATCH "$endpoint" -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -f body="$notes" --silent
+            fi
+            upload=$(jq -er '.upload_url | split("{")[0]' <<< "$release")
+            expected_upload="https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$release_id/assets"
+            [[ "${upload,,}" == "${expected_upload,,}" ]] || fail 'Unexpected release asset upload URL.'
+            require_draft
+            curl --fail-with-body --silent --show-error --request POST \
+              --header "Authorization: Bearer $GH_TOKEN" --header 'Content-Type: application/zip' \
+              --data-binary "@package/$asset" "$upload?name=$asset" --output "$RUNNER_TEMP/imowner-upload.json"
             gh api "$endpoint" | jq -e --arg name "$asset" --arg digest "sha256:$SHA256" \
               'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)' >/dev/null \
               || fail 'Uploaded asset checksum mismatch.'
           fi
           verify_tag
-          gh api --method PATCH "$endpoint" -F draft=false --jq '.html_url'
+          require_draft
+          released=$(gh api --method PATCH "$endpoint" -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+            -f name="IMOwner $TAG" -F draft=false)
+          jq -e --arg tag "$TAG" --arg name "IMOwner $TAG" \
+            '.draft == false and .tag_name == $tag and .name == $name' <<< "$released" >/dev/null \
+            || fail 'Published release metadata mismatch.'
+          verify_tag
+          jq -r '.html_url' <<< "$released"
