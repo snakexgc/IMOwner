@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using IMOwner;
 
@@ -26,6 +27,19 @@ internal static class SkipReasons
             if (all != new OwnershipResult(0, 1, 3, 2) || messages.Count != 3)
                 throw new Exception($"Unexpected mixed result: {all}");
             CheckSummary(all, "已更改 0 项，失败 1 项，跳过 5 项。", "  已是目标所有者，跳过 3 项", "  路径含链接等重解析点，跳过 2 项");
+
+            var probe = new FileInfo(Path.Combine(target.FullName, "probe.txt"));
+            File.WriteAllText(probe.FullName, "outside the selected tree");
+            string probeDacl = probe.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+            try
+            {
+                Ownership.Apply([link, Path.Combine(link, probe.Name)], owner, true, messages.Add, default,
+                    out var junctions, grantFullControl: true);
+                if (junctions.ReparsePoints != 2 || junctions.AccessGranted != 0 || junctions.AccessAlreadyGranted != 0 ||
+                    probe.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access) != probeDacl)
+                    throw new Exception("Full-control processing followed a junction.");
+            }
+            finally { probe.Delete(); }
 
             messages.Clear();
             using var cancel = new CancellationTokenSource();

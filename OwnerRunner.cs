@@ -17,12 +17,12 @@ internal static class OwnerRunner
 {
     private const int MaxRequestBytes = 16 * 1024 * 1024;
     private const int MaxLogBytes = 256 * 1024;
-    private sealed record Request(string OwnerSid, bool Recursive, string[] Paths);
+    private sealed record Request(string OwnerSid, bool Recursive, string[] Paths, bool GrantFullControl);
 
     public static Task<int> RunAsync(IReadOnlyList<string> paths, string ownerSid, bool recursive,
-        Action<string> log, CancellationToken token)
+        Action<string> log, CancellationToken token, bool grantFullControl = false)
     {
-        var request = new Request(ownerSid, recursive, paths.ToArray());
+        var request = new Request(ownerSid, recursive, paths.ToArray(), grantFullControl);
         return Task.Run(async () =>
         {
             try
@@ -171,11 +171,11 @@ internal static class OwnerRunner
         OwnershipResult result = default;
         try
         {
-            Ownership.Apply(request.Paths, sid, request.Recursive, log, token, out result);
+            Ownership.Apply(request.Paths, sid, request.Recursive, log, token, out result, request.GrantFullControl);
         }
         finally { result.LogSummary(log); }
         token.ThrowIfCancellationRequested();
-        return result.Failed == 0 ? 0 : 1;
+        return result.Failed == 0 && result.AccessFailed == 0 ? 0 : 1;
     }
 
     private static async Task<int> RunElevated(Request request, Action<string> log, CancellationToken token)
@@ -360,7 +360,7 @@ internal static class OwnerRunner
 
         using var form = new Form();
         Ui.Window(form, "IMOwner · 确认更改所有者", new Size(660, 420), new Size(480, 340));
-        var layout = Ui.Rows(48, 40, 34, -100, 48);
+        var layout = Ui.Rows(48, 40, 34, request.GrantFullControl ? 32 : 0, -100, 48);
         layout.Padding = new Padding(16);
         layout.Controls.Add(Ui.Label("确认更改所有者", title: true), 0, 0);
         var account = new TextBox { ReadOnly = true, Text = owner, Dock = DockStyle.Fill, AccessibleName = "新所有者" };
@@ -372,17 +372,19 @@ internal static class OwnerRunner
         layout.Controls.Add(accountRow, 0, 1);
         layout.Controls.Add(Ui.Label($"所选目标 {request.Paths.Length} 项　·　" +
             (request.Recursive ? "包含文件夹中的子项" : "仅更改所选项")), 0, 2);
+        if (request.GrantFullControl)
+            layout.Controls.Add(Ui.Label("确认所有权后，向上述新所有者授予完全控制权。"), 0, 3);
         var targets = new TextBox { Multiline = true, ReadOnly = true, WordWrap = false,
             ScrollBars = ScrollBars.Both, Dock = DockStyle.Fill, Lines = DisplayTargets(request.Paths), AccessibleName = "所选目标完整路径" };
-        layout.Controls.Add(targets, 0, 3);
+        layout.Controls.Add(targets, 0, 4);
         var cancel = Ui.Button("取消");
         cancel.DialogResult = DialogResult.Cancel;
-        var approve = Ui.Button("更改所有者", primary: true);
+        var approve = Ui.Button(request.GrantFullControl ? "更改并授权" : "更改所有者", primary: true);
         approve.DialogResult = DialogResult.OK;
         var buttons = Ui.Actions(cancel, approve);
         buttons.FlowDirection = FlowDirection.RightToLeft;
         buttons.Padding = new Padding(0, 8, 0, 0);
-        layout.Controls.Add(buttons, 0, 4);
+        layout.Controls.Add(buttons, 0, 5);
         form.Controls.Add(layout);
         form.CancelButton = cancel;
         form.AcceptButton = cancel;

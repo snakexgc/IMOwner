@@ -9,7 +9,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>IMOwner.ico</ApplicationIcon>
     <AssemblyTitle>IMOwner</AssemblyTitle>
-    <Version>1.0.2</Version>
+    <Version>1.1.0</Version>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <Description>Windows 文件所有权与占用管理</Description>
     <DefaultItemExcludes>$(DefaultItemExcludes);dist/**;tests/**</DefaultItemExcludes>

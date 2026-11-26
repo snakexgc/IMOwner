@@ -29,6 +29,7 @@ internal static class SmokeTests
             TestQueue(tree, path);
             QueuedTasks.Verify(scratch.FullName);
             TestOwners(tree, path);
+            FullControlTests.Verify(scratch.FullName);
             TestLocks(tree, path, Path.Combine(scratch.FullName, "ready"));
             TestLiteralNames(scratch.FullName);
             Console.WriteLine("PASS");
@@ -72,25 +73,31 @@ internal static class SmokeTests
     private static void TestOptionsLayout(Form form)
     {
         var controls = Children(form).ToArray();
-        var checkbox = controls.OfType<CheckBox>().Single();
+        var recursive = controls.OfType<CheckBox>().Single(box => box.Text == "替换子容器和对象的所有者");
+        var fullControl = controls.OfType<CheckBox>().Single(box => box.Text == "获取完全控制权");
         var help = controls.OfType<Label>().Single(label => label.Text.StartsWith("查看占用程序"));
         var apply = controls.OfType<Button>().Single(button => button.Text == "更改所有者");
         var unlock = controls.OfType<Button>().Single(button => button.Text == "查找并解除占用");
-        var sidebar = controls.OfType<ScrollableControl>().Single(control => control.AutoScroll && control.Contains(checkbox));
-        using var large = new Font(checkbox.Font.FontFamily, 16);
+        var sidebar = controls.OfType<ScrollableControl>().Single(control => control.AutoScroll && control.Contains(recursive));
+        using var large = new Font(recursive.Font.FontFamily, 16);
         form.Size = form.MinimumSize;
         foreach (var font in new[] { form.Font, large })
         {
-            checkbox.Font = help.Font = font;
+            recursive.Font = fullControl.Font = help.Font = font;
             sidebar.AutoScrollPosition = Point.Empty;
             Application.DoEvents();
             const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl;
-            int captionWidth = checkbox.ClientSize.Width - checkbox.LogicalToDeviceUnits(18);
-            int captionHeight = TextRenderer.MeasureText(checkbox.Text, font, new Size(captionWidth, int.MaxValue), flags).Height;
+            foreach (var checkbox in new[] { recursive, fullControl })
+            {
+                int captionWidth = checkbox.ClientSize.Width - checkbox.LogicalToDeviceUnits(18);
+                int captionHeight = TextRenderer.MeasureText(checkbox.Text, font, new Size(captionWidth, int.MaxValue), flags).Height;
+                Check(checkbox.Height >= captionHeight, $"Checkbox '{checkbox.Text}' fits at {font.SizeInPoints} pt");
+            }
             int helpHeight = TextRenderer.MeasureText(help.Text, font, new Size(help.Width, int.MaxValue), flags).Height;
-            Check(checkbox.Height >= captionHeight && help.Height >= helpHeight, "Sidebar text has enough height at " + font.SizeInPoints + " pt");
-            Check(apply.PointToScreen(Point.Empty).Y - checkbox.PointToScreen(new Point(0, checkbox.Height)).Y >= 6,
-                "Recursive checkbox is separated from the action button");
+            Check(help.Height >= helpHeight, "Sidebar text has enough height at " + font.SizeInPoints + " pt");
+            Check(fullControl.PointToScreen(Point.Empty).Y >= recursive.PointToScreen(new Point(0, recursive.Height)).Y &&
+                apply.PointToScreen(Point.Empty).Y - fullControl.PointToScreen(new Point(0, fullControl.Height)).Y >= 6,
+                "Full control appears between the recursion checkbox and the action button");
             sidebar.AutoScrollPosition = new Point(0, sidebar.VerticalScroll.Maximum);
             Application.DoEvents();
             Check(sidebar.RectangleToScreen(sidebar.ClientRectangle).Contains(unlock.RectangleToScreen(unlock.ClientRectangle)),

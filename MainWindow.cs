@@ -2,9 +2,15 @@ using System.Security.Principal;
 
 namespace IMOwner;
 
-internal sealed record FileJob(int Number, StartupAction Action, string[] Paths, string Owner, string OwnerLabel, bool Recursive)
+internal sealed record FileJob(int Number, StartupAction Action, string[] Paths, string Owner, string OwnerLabel,
+    bool Recursive, bool GrantFullControl)
 {
-    internal string Name => Action == StartupAction.Take ? "获取所有权" : "解除占用";
+    internal string Name => Action switch
+    {
+        StartupAction.Take when GrantFullControl => "获取所有权和完全控制权",
+        StartupAction.Take => "获取所有权",
+        _ => "解除占用"
+    };
     internal string Target => Paths.Length == 1 ? Paths[0] : $"{Paths[0]} 等 {Paths.Length} 个目标";
 }
 
@@ -29,6 +35,10 @@ internal sealed class MainWindow : Form
     private readonly Button cancel = Ui.Button("取消操作");
     private readonly ComboBox owner = new() { Dock = DockStyle.Top, AccessibleName = "新所有者" };
     private readonly CheckBox recursive = new WrappingCheckBox { Text = "替换子容器和对象的所有者", Checked = true, AutoSize = true };
+    private readonly CheckBox fullControl = new WrappingCheckBox
+    {
+        Text = "获取完全控制权", AutoSize = true, AccessibleDescription = "更改所有者后，为所选的新所有者授予完全控制权。"
+    };
     private readonly ListBox history = new()
     {
         Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, HorizontalScrollbar = true,
@@ -99,7 +109,7 @@ internal sealed class MainWindow : Form
         workspace.Controls.Add(queue, 0, 0);
 
         var side = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Ui.Surface, Margin = Padding.Empty };
-        var options = Ui.Rows(0, 0, 0, 0, 0, 1, 0, 0, 0);
+        var options = Ui.Rows(0, 0, 0, 0, 0, 0, 1, 0, 0, 0);
         options.Dock = DockStyle.Top;
         options.AutoSize = true;
         options.AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -116,12 +126,13 @@ internal sealed class MainWindow : Form
         owner.Items.AddRange(new object[] { $"当前用户 · {currentAccount}", "Administrators · 本机管理员组" });
         owner.SelectedIndex = 0;
         AddOption(owner, 2, 8);
-        AddOption(recursive, 3, 10);
-        AddOption(apply, 4, 16);
-        options.Controls.Add(new Panel { Dock = DockStyle.Fill, BackColor = SystemColors.ControlLight, Margin = Padding.Empty }, 0, 5);
-        AddOption(Ui.Label("文件占用", heading: true), 6, 5, gapAbove: 12);
-        AddOption(Ui.Label("查看占用程序，选择要关闭的进程。"), 7, 8);
-        AddOption(unlock, 8, 0);
+        AddOption(recursive, 3, 4);
+        AddOption(fullControl, 4, 10);
+        AddOption(apply, 5, 16);
+        options.Controls.Add(new Panel { Dock = DockStyle.Fill, BackColor = SystemColors.ControlLight, Margin = Padding.Empty }, 0, 6);
+        AddOption(Ui.Label("文件占用", heading: true), 7, 5, gapAbove: 12);
+        AddOption(Ui.Label("查看占用程序，选择要关闭的进程。"), 8, 8);
+        AddOption(unlock, 9, 0);
         bool scrollLayoutQueued = false;
         options.SizeChanged += (_, _) =>
         {
@@ -316,7 +327,7 @@ internal sealed class MainWindow : Form
         empty.Visible = count == 0;
         targets.Visible = count > 0;
         apply.Enabled = unlock.Enabled = !closing && count > 0;
-        recursive.Enabled = owner.Enabled = shell.Enabled = addFile.Enabled = addFolder.Enabled = !closing;
+        fullControl.Enabled = recursive.Enabled = owner.Enabled = shell.Enabled = addFile.Enabled = addFolder.Enabled = !closing;
         remove.Enabled = !closing && targets.SelectedItems.Count > 0;
         cancel.Visible = active != null;
         cancel.Enabled = active is { IsCancellationRequested: false };
@@ -340,20 +351,20 @@ internal sealed class MainWindow : Form
     }
 
     private void QueueShellTask(StartupAction action, string[] paths) =>
-        Enqueue(action, paths, currentSid, currentAccount, true);
+        Enqueue(action, paths, currentSid, currentAccount, recurse: true, grantFullControl: false);
 
     private void QueueManualTask(StartupAction action)
     {
         var label = owner.Text.Trim();
         var account = label == owner.GetItemText(owner.Items[0]) ? currentSid :
             label == owner.GetItemText(owner.Items[1]) ? "S-1-5-32-544" : label;
-        Enqueue(action, Paths(), account, label, recursive.Checked);
+        Enqueue(action, Paths(), account, label, recursive.Checked, action == StartupAction.Take && fullControl.Checked);
     }
 
-    private void Enqueue(StartupAction action, string[] paths, string account, string label, bool recurse)
+    private void Enqueue(StartupAction action, string[] paths, string account, string label, bool recurse, bool grantFullControl)
     {
         if (closing || paths.Length == 0) return;
-        var job = new FileJob(++lastJobNumber, action, (string[])paths.Clone(), account, label, recurse);
+        var job = new FileJob(++lastJobNumber, action, (string[])paths.Clone(), account, label, recurse, grantFullControl);
         waiting.Enqueue(job);
         jobs.Items.Add(new ListViewItem(new[] { "等待中", $"#{job.Number} {job.Name}", job.Target })
             { Tag = job, ToolTipText = string.Join(Environment.NewLine, job.Paths.Take(8)) });
@@ -447,13 +458,16 @@ internal sealed class MainWindow : Form
             using var identity = WindowsIdentity.GetCurrent();
             if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
             {
+                var scope = job.Recursive ? "以下项目及其子项" : "以下项目本身";
+                var explanation = $"将更改{scope}的所有者" + (job.GrantFullControl ? "，并授予新所有者完全控制权。" : "。");
                 using var confirmation = new ConfirmWindow("确认更改所有者", $"新所有者：{job.OwnerLabel}  ({sid.Value})",
-                    job.Recursive ? "将更改以下项目及其子项的所有者。" : "将仅更改以下项目本身的所有者。", job.Paths, "更改所有者");
+                    explanation, job.Paths, job.GrantFullControl ? "更改并授权" : "更改所有者");
                 if (confirmation.ShowDialog(this) != DialogResult.OK) { state.Text = $"任务 #{job.Number} 已取消"; WriteLog(state.Text); return; }
             }
             state.Text = "正在更改所有者，请留意 Windows 授权或确认窗口…";
-            WriteLog($"更改所有者 · {job.Paths.Length} 个目标 · {sid.Value} · {(job.Recursive ? "包含子项" : "仅目标本身")}");
-            int result = await OwnerRunner.RunAsync(job.Paths, sid.Value, job.Recursive, WriteLog, active.Token);
+            WriteLog($"更改所有者 · {job.Paths.Length} 个目标 · {sid.Value} · {(job.Recursive ? "包含子项" : "仅目标本身")}" +
+                (job.GrantFullControl ? " · 授予新所有者完全控制权" : ""));
+            int result = await OwnerRunner.RunAsync(job.Paths, sid.Value, job.Recursive, WriteLog, active.Token, job.GrantFullControl);
             state.Text = result switch { 0 => "操作已完成，详情见操作记录", 2 => "操作已取消", _ => "操作未完全完成，详情见操作记录" };
         }
         catch (OperationCanceledException) { state.Text = $"任务 #{job.Number} 已取消"; WriteLog(state.Text); }

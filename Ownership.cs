@@ -1,19 +1,23 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 
 namespace IMOwner;
 
-internal readonly record struct OwnershipResult(int Changed, int Failed, int AlreadyOwned, int ReparsePoints)
+internal readonly record struct OwnershipResult(int Changed, int Failed, int AlreadyOwned, int ReparsePoints,
+    int AccessGranted = 0, int AccessAlreadyGranted = 0, int AccessFailed = 0, bool GrantFullControl = false)
 {
     public int Skipped => AlreadyOwned + ReparsePoints;
 
     public void LogSummary(Action<string> log)
     {
-        log($"已更改 {Changed} 项，失败 {Failed} 项，跳过 {Skipped} 项。");
+        log((GrantFullControl ? "所有者：" : "") + $"已更改 {Changed} 项，失败 {Failed} 项，跳过 {Skipped} 项。");
         if (AlreadyOwned > 0) log($"  已是目标所有者，跳过 {AlreadyOwned} 项");
         if (ReparsePoints > 0) log($"  路径含链接等重解析点，跳过 {ReparsePoints} 项");
+        if (GrantFullControl)
+            log($"完全控制权限：已授权 {AccessGranted} 项，已有授权 {AccessAlreadyGranted} 项，授权失败 {AccessFailed} 项。");
     }
 }
 
@@ -34,12 +38,12 @@ internal static class Ownership
     }
 
     public static void Apply(IReadOnlyList<string> paths, SecurityIdentifier owner, bool recursive,
-        Action<string> log, CancellationToken cancellation, out OwnershipResult result)
+        Action<string> log, CancellationToken cancellation, out OwnershipResult result, bool grantFullControl = false)
     {
         ArgumentNullException.ThrowIfNull(paths);
         ArgumentNullException.ThrowIfNull(owner);
         ArgumentNullException.ThrowIfNull(log);
-        var operation = new Operation(owner, recursive, log, cancellation);
+        var operation = new Operation(owner, recursive, grantFullControl, log, cancellation);
         try
         {
             cancellation.ThrowIfCancellationRequested();
@@ -75,11 +79,14 @@ internal static class Ownership
         }
     }
 
-    private sealed class Operation(SecurityIdentifier owner, bool recursive, Action<string> log, CancellationToken cancellation)
+    private sealed class Operation(SecurityIdentifier owner, bool recursive, bool grantFullControl,
+        Action<string> log, CancellationToken cancellation)
     {
         private readonly byte[] ownerBytes = ToBytes(owner);
         private int changed, failed, alreadyOwned, reparsePoints;
-        public OwnershipResult Result => new(changed, failed, alreadyOwned, reparsePoints);
+        private int accessGranted, accessAlreadyGranted, accessFailed;
+        public OwnershipResult Result => new(changed, failed, alreadyOwned, reparsePoints,
+            accessGranted, accessAlreadyGranted, accessFailed, grantFullControl);
 
         public void VisitSelection(string input)
         {
@@ -182,6 +189,27 @@ internal static class Ownership
                     if (error != 0)
                         throw new Win32Exception((int)error);
                     changed++;
+                }
+                if (grantFullControl)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    try
+                    {
+                        if (GrantFullControl(open, info, owner))
+                        {
+                            accessGranted++;
+                            if (!info.Attributes.HasFlag(FileAttributes.Directory) && info.NumberOfLinks > 1)
+                                log($"硬链接共用访问权限（{info.NumberOfLinks} 个名称）：{path}");
+                        }
+                        else
+                            accessAlreadyGranted++;
+                    }
+                    catch (Exception ex) when (IsFileError(ex) &&
+                        ex is not Win32Exception { NativeErrorCode: ErrorReparsePointEncountered })
+                    {
+                        accessFailed++;
+                        log($"完全控制权限授权失败：{path}（{ex.Message}）");
+                    }
                 }
             }
             catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorReparsePointEncountered)
@@ -318,6 +346,86 @@ internal static class Ownership
         finally { LocalFree(descriptor); }
     }
 
+    private static bool GrantFullControl(Func<uint, SafeFileHandle> open, HandleInformation info, SecurityIdentifier owner)
+    {
+        const uint daclInformation = 4;
+        const int fullControl = (int)FileSystemRights.FullControl;
+        using var file = OpenForAccessRules(open, info);
+        uint error = GetSecurityInfo(file, 1, daclInformation, out _, 0, 0, 0, out var descriptor);
+        if (error != 0)
+            throw new Win32Exception((int)error);
+        RawSecurityDescriptor security;
+        try
+        {
+            var bytes = new byte[GetSecurityDescriptorLength(descriptor)];
+            Marshal.Copy(descriptor, bytes, 0, bytes.Length);
+            security = new RawSecurityDescriptor(bytes, 0);
+        }
+        finally { LocalFree(descriptor); }
+
+        var acl = security.DiscretionaryAcl;
+        if (acl is null) return false; // A null DACL already allows everyone full access.
+        int insertion = acl.Count;
+        int granted = 0, deniedByInheritance = 0;
+        for (int index = 0; index < acl.Count; index++)
+        {
+            var entry = acl[index];
+            if (entry.IsInherited)
+                insertion = Math.Min(insertion, index);
+            if (entry is not QualifiedAce ace || ace.AceFlags.HasFlag(AceFlags.InheritOnly))
+                continue;
+            bool target = ace.SecurityIdentifier.Equals(owner);
+            int mask = FileRightsMask(ace.AccessMask);
+            if (ace.AceQualifier == AceQualifier.AccessDenied && mask != 0)
+            {
+                // A group or conditional inherited deny can precede the owner's inherited allow.
+                if (entry.IsInherited)
+                    deniedByInheritance |= mask & ~granted;
+                else if (ace is CommonAce && !ace.IsCallback &&
+                    (target || ace.SecurityIdentifier.IsWellKnown(WellKnownSidType.WorldSid) ||
+                     ace.SecurityIdentifier.IsWellKnown(WellKnownSidType.WinCreatorOwnerRightsSid)))
+                    throw new UnauthorizedAccessException("现有显式拒绝规则与完全控制权限冲突。");
+            }
+            else if (target && ace is CommonAce && !ace.IsCallback && ace.AceQualifier == AceQualifier.AccessAllowed)
+                granted |= entry.IsInherited ? mask & ~deniedByInheritance : mask;
+        }
+        if (granted == fullControl) return false;
+
+        // Scope the allow ACE to this object; VisitTree handles each selected descendant.
+        var allow = new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, fullControl, owner, false, null);
+        if (acl.BinaryLength + allow.BinaryLength > GenericAcl.MaxBinaryLength)
+            throw new IOException("访问控制列表已满，无法添加完全控制权限。");
+        acl.InsertAce(insertion, allow);
+        // NTFS retains SE_DACL_AUTO_INHERITED on an update when both AI and AR are supplied.
+        if (security.ControlFlags.HasFlag(ControlFlags.DiscretionaryAclAutoInherited))
+            security.SetFlags(security.ControlFlags | ControlFlags.DiscretionaryAclAutoInheritRequired);
+        var updated = new byte[security.BinaryLength];
+        security.GetBinaryForm(updated, 0);
+        // SetSecurityInfo may walk children to propagate OTHER existing inheritable ACEs.
+        // Set only this verified handle's DACL, retaining its inheritance/protection flags.
+        int status = NtSetSecurityObject(file, daclInformation, updated);
+        if (status < 0)
+            throw new Win32Exception((int)RtlNtStatusToDosError(status));
+        return true;
+    }
+
+    private static int FileRightsMask(int mask)
+    {
+        // FILE_GENERIC_READ / WRITE / EXECUTE also include their standard rights.
+        if ((mask & 0x10000000) != 0) return (int)FileSystemRights.FullControl;
+        if ((mask & unchecked((int)0x80000000)) != 0) mask |= 0x120089;
+        if ((mask & 0x40000000) != 0) mask |= 0x120116;
+        if ((mask & 0x20000000) != 0) mask |= 0x1200a0;
+        return mask & (int)FileSystemRights.FullControl;
+    }
+
+    private static SafeFileHandle OpenForAccessRules(Func<uint, SafeFileHandle> open, HandleInformation info)
+    {
+        try { return OpenSame(open, ReadControl | WriteDac, info); }
+        // A read-only handle still suffices to recognize an existing grant.
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 5) { return OpenSame(open, ReadControl, info); }
+    }
+
     private sealed class DirectoryCursor(string path, SafeFileHandle handle) : IDisposable
     {
         public string Path { get; } = path;
@@ -434,7 +542,7 @@ internal static class Ownership
 
     private static Win32Exception LastError() => new(Marshal.GetLastWin32Error());
     private const uint ReadAttributes = 0x80, Traverse = 0x20, ListDirectory = 1;
-    private const uint WriteOwner = 0x80000, ReadControl = 0x20000, ShareReadWrite = 3;
+    private const uint WriteOwner = 0x80000, WriteDac = 0x40000, ReadControl = 0x20000, ShareReadWrite = 3;
     private const uint OpenFlags = 0x02200000; // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
 
     [StructLayout(LayoutKind.Sequential)]
@@ -484,6 +592,10 @@ internal static class Ownership
         out IoStatusBlock ioStatus, uint share, uint options);
     [DllImport("ntdll.dll")]
     private static extern uint RtlNtStatusToDosError(int status);
+    [DllImport("ntdll.dll")]
+    private static extern int NtSetSecurityObject(SafeFileHandle file, uint securityInformation, byte[] descriptor);
+    [DllImport("advapi32.dll")]
+    private static extern uint GetSecurityDescriptorLength(nint descriptor);
     [DllImport("advapi32.dll")]
     private static extern uint SetSecurityInfo(SafeFileHandle file, int objectType, uint securityInformation,
         byte[] owner, nint group, nint dacl, nint sacl);
