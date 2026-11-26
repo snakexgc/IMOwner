@@ -1,0 +1,160 @@
+name: Build and release IMOwner
+
+on:
+  push:
+    branches: ['**']
+
+permissions: {}
+
+jobs:
+  build:
+    if: ${{ !github.event.deleted }}
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.package.outputs.tag }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        id: dotnet
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build and verify the portable ZIP
+        id: package
+        shell: pwsh
+        env:
+          SDK_VERSION: ${{ steps.dotnet.outputs.dotnet-version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!(Test-Path global.json)) {
+            @{ sdk = @{ version = $env:SDK_VERSION; rollForward = 'disable' } } |
+              ConvertTo-Json | Set-Content global.json -Encoding utf8
+          }
+          if ((dotnet --version) -notmatch '^10\.0\.') { throw 'Expected a .NET 10 SDK.' }
+          $base = (dotnet msbuild IMOwner.csproj -nologo -getProperty:Version).Trim()
+          if ($base -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid project version: $base" }
+          $version = "$base-build.$env:GITHUB_RUN_NUMBER"
+          $tag = "v$version"
+          $product = "$version+$env:GITHUB_SHA"
+          $publish = Join-Path $env:RUNNER_TEMP 'imowner-publish'
+          $zip = "IMOwner-$tag-win-x64.zip"
+          dotnet build tests/IMOwner.SmokeTests.csproj -c Release
+          dotnet publish IMOwner.csproj -c Release -r win-x64 --self-contained true -o $publish "-p:InformationalVersion=$product" -p:IncludeSourceRevisionInInformationalVersion=false -p:DebugType=None -p:DebugSymbols=false
+          [IO.Compression.ZipFile]::CreateFromDirectory($publish, (Join-Path $PWD $zip))
+
+          $check = Join-Path $env:RUNNER_TEMP 'imowner-extracted'
+          [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $PWD $zip), $check)
+          foreach ($file in 'IMOwner.exe','IMOwner.dll','IMOwner.deps.json','IMOwner.runtimeconfig.json','README.md','LICENSE','coreclr.dll','hostfxr.dll','System.Windows.Forms.dll') {
+            if (!(Test-Path -LiteralPath (Join-Path $check $file) -PathType Leaf)) { throw "Missing $file" }
+          }
+          foreach ($pack in 'Microsoft.NETCore.App.Runtime.win-x64','Microsoft.WindowsDesktop.App.Runtime.win-x64') {
+            if (!(Test-Path -Path "$check/licenses/$pack/LICENSE*" -PathType Leaf)) { throw "Missing $pack license" }
+          }
+          if (!(Test-Path -Path "$check/licenses/Microsoft.NETCore.App.Runtime.win-x64/THIRD-PARTY-NOTICES*" -PathType Leaf)) { throw 'Missing .NET runtime notices' }
+          $exe = Join-Path $check 'IMOwner.exe'
+          if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -cne $product) { throw 'Unexpected executable version.' }
+          $process = Start-Process -FilePath $exe -ArgumentList '--owner-worker' -WindowStyle Hidden -PassThru
+          if (!$process.WaitForExit(15000)) { $process.Kill(); throw 'Worker startup timed out.' }
+          if ($process.ExitCode -ne 1) { throw "Unexpected worker exit code: $($process.ExitCode)" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "sha256=$((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: portable-${{ github.run_attempt }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: imowner-release-${{ needs.build.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: package
+
+      - name: Publish the verified asset at the pushed commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          asset="IMOwner-$TAG-win-x64.zip"
+          printf '%s  %s\n' "$SHA256" "package/$asset" | sha256sum --check
+          api="repos/$GITHUB_REPOSITORY"
+          marker="<!-- IMOwner run=$GITHUB_RUN_ID commit=$GITHUB_SHA -->"
+          notes=$(printf 'Windows x64 portable build.\n\nCommit: %s\nSHA-256: %s\n\n%s' "$GITHUB_SHA" "$SHA256" "$marker")
+          fail() { echo "::error::$*" >&2; exit 1; }
+
+          # A pending draft tag may have no Git ref yet. GraphQL also finds that draft.
+          state=$(gh api graphql -f owner="$GITHUB_REPOSITORY_OWNER" -f repo="${GITHUB_REPOSITORY#*/}" \
+            -f tag="$TAG" -f ref="refs/tags/$TAG" -f query='
+            query($owner:String!, $repo:String!, $tag:String!, $ref:String!) {
+              repository(owner:$owner, name:$repo) { release(tagName:$tag) { databaseId } ref(qualifiedName:$ref) { target { oid } } }
+            }' --jq '.data.repository')
+          release_id=$(jq -r '.release.databaseId // empty' <<< "$state")
+          ref_sha=$(jq -r '.ref.target.oid // empty' <<< "$state")
+          if [[ -z "$release_id" ]]; then
+            [[ -z "$ref_sha" ]] || fail "Tag $TAG already exists outside this release."
+            release_id=$(gh api "$api/releases" -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+              -f name="IMOwner $TAG" -f body="$notes" -F draft=true --jq '.id')
+          fi
+
+          endpoint="$api/releases/$release_id"
+          release=$(gh api "$endpoint")
+          jq -e --arg marker "$marker" --arg tag "$TAG" \
+            '.tag_name == $tag and (.body | split("\n") | index($marker) != null)' <<< "$release" >/dev/null \
+            || fail 'Existing release belongs to another workflow run.'
+          published=$(jq -r '.draft | not' <<< "$release")
+          if [[ "$published" == false ]]; then
+            [[ $(jq -r '.target_commitish' <<< "$release") == "$GITHUB_SHA" ]] || fail 'Draft targets a different commit.'
+            if [[ -z "$ref_sha" ]]; then
+              gh api "$api/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+            fi
+          fi
+          verify_tag() {
+            [[ $(gh api "$api/git/ref/tags/$TAG" --jq '.object.sha') == "$GITHUB_SHA" ]] || fail "Tag $TAG does not point to the pushed commit."
+          }
+          verify_tag
+          existing=$(jq -c --arg name "$asset" '.assets[] | select(.name == $name)' <<< "$release")
+          if [[ -n "$existing" && $(jq -r '.state' <<< "$existing") == uploaded ]]; then
+            # An entire workflow rerun can rebuild a ZIP with different timestamps. Keep the original verified upload.
+            digest=$(jq -r '.digest' <<< "$existing")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || fail 'Existing asset has no SHA-256 digest.'
+            jq -e --arg checksum "SHA-256: ${digest#sha256:}" \
+              '.body | split("\n") | index($checksum) != null' <<< "$release" >/dev/null || fail 'Existing asset checksum mismatch.'
+            if [[ "$published" == true ]]; then echo "Already published: $TAG"; exit 0; fi
+          else
+            [[ "$published" == false ]] || fail 'Published release has no completed portable asset.'
+            if [[ -n "$existing" ]]; then
+              [[ $(jq -r '.state' <<< "$existing") == starter ]] || fail 'Unexpected draft asset state.'
+              gh api --method DELETE "$api/releases/assets/$(jq -r '.id' <<< "$existing")"
+            fi
+            gh api --method PATCH "$endpoint" -f body="$notes" --silent
+            gh release upload "$TAG" "package/$asset" --repo "$GITHUB_REPOSITORY"
+            gh api "$endpoint" | jq -e --arg name "$asset" --arg digest "sha256:$SHA256" \
+              'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)' >/dev/null \
+              || fail 'Uploaded asset checksum mismatch.'
+          fi
+          verify_tag
+          gh api --method PATCH "$endpoint" -F draft=false --jq '.html_url'

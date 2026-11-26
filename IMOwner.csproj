@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>IMOwner.ico</ApplicationIcon>
+    <AssemblyTitle>IMOwner</AssemblyTitle>
+    <Version>1.0.2</Version>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <Description>Windows 文件所有权与占用管理</Description>
+    <DefaultItemExcludes>$(DefaultItemExcludes);dist/**;tests/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="IMOwner.SmokeTests" />
+    <None Update="README.md" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="LICENSE" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="IncludeRuntimeNotices" AfterTargets="ComputeFilesToPublish" Condition="'$(SelfContained)' == 'true'">
+    <PropertyGroup>
+      <_RedistributedRuntimePacks>;@(RuntimePackAsset->Metadata('NuGetPackageId')->Distinct());</_RedistributedRuntimePacks>
+    </PropertyGroup>
+    <ItemGroup>
+      <_RuntimeNotice Include="%(ResolvedRuntimePack.PackageDirectory)/LICENSE*;%(ResolvedRuntimePack.PackageDirectory)/THIRD-PARTY-NOTICES*"
+                      Condition="$(_RedistributedRuntimePacks.Contains(';%(ResolvedRuntimePack.Identity);'))">
+        <PackName>%(ResolvedRuntimePack.Identity)</PackName>
+      </_RuntimeNotice>
+      <ResolvedFileToPublish Include="@(_RuntimeNotice)">
+        <RelativePath>licenses/%(_RuntimeNotice.PackName)/%(_RuntimeNotice.Filename)%(_RuntimeNotice.Extension)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+</Project>
